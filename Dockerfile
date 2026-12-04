@@ -27,8 +27,11 @@ RUN micromamba install -y -n base -c conda-forge python=3.12 pip && \
     micromamba clean --all --yes
 
 WORKDIR /app/oadr-cpep
+# Install with the [cloudos] extra: this image is what runs the Nextflow workflow,
+# and the workflow supports --cohort-id, which needs the Cohort Browser client.
+# The extra stays optional for a plain `pip install oadr-cpep`.
 RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel && \
-    python -m pip install --no-cache-dir .
+    python -m pip install --no-cache-dir '.[cloudos]'
 
 ENV PYTHONPATH="/app/oadr-cpep/src"
 
