@@ -7,20 +7,26 @@ license = { text = "MIT" }
 authors = [
   { name = "Anne Deslattes Mays, PhD", email = "adeslat@scitechcon.org" },
 ]
-requires-python = ">=3.9"
-# scikit-learn is pinned exactly, on purpose. RandomForest results shift between
+requires-python = ">=3.10"   # floor set by the pinned scikit-learn 1.7.2
+# scikit-learn is pinned exactly, on purpose. RandomForest output shifts between
 # scikit-learn minor versions (1.7.2 and 1.9.1 give different forests on identical
 # data), and scikit-learn makes no cross-version guarantee about estimator output.
-# In a federated study that is not cosmetic: two sites that build this image weeks
+# In a federated study that is not cosmetic: two sites that build the image weeks
 # apart would fit different forests and the aggregator would union them as though
 # they were comparable. Ridge and LASSO are deterministic solvers and unaffected.
+#
+# 1.7.2 specifically: it produced the committed results/, so the published image
+# reproduces them exactly, and it is the newest release installable on every Python
+# this package claims to support (1.8+ require >=3.11, which would break both
+# requires-python above and the 3.10 docs build).
+#
 # numpy needs only a floor: its legacy RandomState streams are guaranteed stable
 # across versions by numpy's own backwards-compatibility policy.
 dependencies = [
   "typer",
   "numpy>=2.0",
   "pandas",
-  "scikit-learn==1.9.1",
+  "scikit-learn==1.7.2",
   "scipy",
   "matplotlib",
   "plotly",
