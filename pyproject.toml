@@ -8,11 +8,19 @@ authors = [
   { name = "Anne Deslattes Mays, PhD", email = "adeslat@scitechcon.org" },
 ]
 requires-python = ">=3.9"
+# scikit-learn is pinned exactly, on purpose. RandomForest results shift between
+# scikit-learn minor versions (1.7.2 and 1.9.1 give different forests on identical
+# data), and scikit-learn makes no cross-version guarantee about estimator output.
+# In a federated study that is not cosmetic: two sites that build this image weeks
+# apart would fit different forests and the aggregator would union them as though
+# they were comparable. Ridge and LASSO are deterministic solvers and unaffected.
+# numpy needs only a floor: its legacy RandomState streams are guaranteed stable
+# across versions by numpy's own backwards-compatibility policy.
 dependencies = [
   "typer",
-  "numpy",
+  "numpy>=2.0",
   "pandas",
-  "scikit-learn",
+  "scikit-learn==1.9.1",
   "scipy",
   "matplotlib",
   "plotly",
