@@ -108,6 +108,30 @@ def describe_cohort(cohort_id, profilename=""):
     return tables
 
 
+def discover_schema(cohort_id, profilename=""):
+    """The cohort's one OMOP schema name -> str.
+
+    A federated run hands every arm the same parameter table and varies only the
+    cohort id, so the schema cannot be typed in: four studies live in four schemas
+    and one field cannot hold them all. It has to be derived from the handle that
+    does vary.
+
+    Exactly one schema is the only unambiguous case. Several, or none, means the
+    caller has to say which, because guessing would read someone else's data under
+    this arm's label and report it without complaint.
+    """
+    cb = _client()
+    names = [s.get("name")
+             for s in cb.cohort_tables(cohort_id, profilename=profilename).schemas
+             if s.get("name")]
+    if len(names) != 1:
+        raise SystemExit(
+            f"cohort {cohort_id} exposes {len(names)} schemas "
+            f"({', '.join(names) or 'none'}); pass --schema to choose one")
+    logger.info(f"cohort {cohort_id}: schema {names[0]} (discovered)")
+    return names[0]
+
+
 def run_query(cohort_id, sql, profilename="", max_rows=None):
     """Validate, count, then fetch — so a large cohort is never pulled by accident.
 

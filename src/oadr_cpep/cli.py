@@ -8,6 +8,7 @@ A single typer app, one thin wrapper per single-function step:
                fit-logistic                    (responder classifier -> ROC AUC)
                fit-models                      (convenience: runs all of them)
                apply-coefficients              (this site's solo-vs-federated outcome)
+               round-metrics                   (paired assessment across the rounds)
   aggregator : consensus-features, aggregate-vectors
 
 Inputs are either explicit files or a Cohort Browser selection (--cohort-id).
@@ -59,9 +60,39 @@ def _sql_text(text, path, flag):
     return text
 
 
+SCHEMA_PLACEHOLDER = "@schema@"
+
+
+def _resolve_schema(sqls, schema, cohort_id, cb_profile):
+    """The schema to substitute into the queries -> str, or None if none is needed.
+
+    Lazy on purpose. A query that names its own schema never triggers a lookup, so
+    every .sql written before this existed keeps working offline and unchanged.
+
+    Asking for a schema that no query can use is an error rather than a quiet no-op.
+    The failure it guards against — one arm's cohort read through another arm's
+    schema name, which is exactly what a single shared parameter table invites —
+    produces wrong numbers and no complaint.
+    """
+    if not any(q and SCHEMA_PLACEHOLDER in q for q in sqls):
+        if schema:
+            raise typer.BadParameter(
+                f"--schema was given but no query contains {SCHEMA_PLACEHOLDER}, so it "
+                f"would be silently ignored; template the query or drop --schema")
+        return None
+    if schema:
+        return schema
+    if not cohort_id:
+        raise typer.BadParameter(
+            f"a query contains {SCHEMA_PLACEHOLDER} but there is no --cohort-id to "
+            f"discover the schema from; pass --schema")
+    from .cohort_data import discover_schema
+    return discover_schema(cohort_id, profilename=cb_profile)
+
+
 def _files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id=None,
            cohort_sql=None, cohort_sql_file=None, cohort_target_sql=None,
-           cohort_target_sql_file=None, max_rows=None, cb_profile=""):
+           cohort_target_sql_file=None, max_rows=None, cb_profile="", schema=None):
     """Collect the input options (Path -> str, dropping any not given) into the
     loader kwargs. Panel A uses tidy+cpeptide; Panel B uses aa+demo+cpeptide
     (+arms/arm-subjects); --cohort-id reads the Cohort Browser instead. The
@@ -71,6 +102,10 @@ def _files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id=None,
     out = {k: str(v) for k, v in m.items() if v is not None}
     sql = _sql_text(cohort_sql, cohort_sql_file, "--cohort-sql")
     target_sql = _sql_text(cohort_target_sql, cohort_target_sql_file, "--cohort-target-sql")
+    found = _resolve_schema((sql, target_sql), schema, cohort_id, cb_profile)
+    if found:
+        sql = sql.replace(SCHEMA_PLACEHOLDER, found) if sql else sql
+        target_sql = target_sql.replace(SCHEMA_PLACEHOLDER, found) if target_sql else target_sql
     if cohort_id:
         if any(k != "cpeptide" for k in out):
             raise typer.BadParameter(
@@ -88,10 +123,10 @@ def _files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id=None,
         raise typer.BadParameter(
             "no input given: pass the panel's data files, or --cohort-id to read "
             "a Cohort Browser selection")
-    elif sql or target_sql or max_rows is not None or cb_profile:
+    elif sql or target_sql or max_rows is not None or cb_profile or schema:
         raise typer.BadParameter(
-            "--cohort-sql / --cohort-target-sql / --max-rows / --cb-profile apply "
-            "only with --cohort-id")
+            "--cohort-sql / --cohort-target-sql / --max-rows / --cb-profile / --schema "
+            "apply only with --cohort-id")
     return out
 
 
@@ -114,6 +149,8 @@ _COHORT_SQL = typer.Option(None, "--cohort-sql", help="Measurement query for --c
 _COHORT_SQL_FILE = typer.Option(None, "--cohort-sql-file", help="Same as --cohort-sql but read from a .sql file (what a Nextflow process stages)")
 _COHORT_TGT = typer.Option(None, "--cohort-target-sql", help="Query returning person_id and the C-peptide AUC target; or use --cpeptide for a local target file")
 _COHORT_TGT_FILE = typer.Option(None, "--cohort-target-sql-file", help="Same as --cohort-target-sql but read from a .sql file")
+_SCHEMA = typer.Option(None, "--schema", help="OMOP schema to substitute for @schema@ in the cohort SQL. Omit to discover it from --cohort-id, which is what lets one shared parameter table serve every arm of a federated run")
+_INIT_VEC = typer.Option(None, "--init-vector", help="Federated payload from the previous round to continue from: this fit solves for the update to it, so --alpha penalises the step away from the aggregate rather than the coefficients. Omit for a cold round")
 _MAX_ROWS = typer.Option(None, "--max-rows", help="Refuse a cohort query matching more rows than this (query() submits one async task per 1000-row page)")
 _CB_PROFILE = typer.Option("", "--cb-profile", help="cloudos-cb-py credential profile name (default: the configured default profile)")
 _ITER = typer.Option(1, "--iteration", help="Federated round this fit belongs to; stamped on every output")
@@ -142,11 +179,12 @@ def select_features_command(
     cohort_target_sql_file: Optional[Path] = _COHORT_TGT_FILE,
     max_rows: Optional[int] = _MAX_ROWS,
     cb_profile: str = _CB_PROFILE,
+    schema: Optional[str] = _SCHEMA,
     seed: int = typer.Option(42, help="Random seed"),
 ):
     """Phase 1 (site): LASSO selects features on this site's own data (alpha chosen by CV)."""
     _select_features(site=site, panel=panel, seed=seed,
-                     **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile))
+                     **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile, schema))
 
 
 # ---------------------------------------------------------------- site: Phase 2 (per method)
@@ -168,7 +206,9 @@ def fit_ridge_command(
     cohort_target_sql_file: Optional[Path] = _COHORT_TGT_FILE,
     max_rows: Optional[int] = _MAX_ROWS,
     cb_profile: str = _CB_PROFILE,
+    schema: Optional[str] = _SCHEMA,
     alpha: float = typer.Option(1.0, help="Ridge L2 penalty"),
+    init_vector: Optional[Path] = _INIT_VEC,
     n_boot: int = typer.Option(2000, help="Bootstrap resamples for the 95% CIs"),
     seed: int = typer.Option(42, help="Random seed"),
     iteration: int = _ITER,
@@ -181,8 +221,8 @@ def fit_ridge_command(
     """Phase 2 (site): fit Ridge on a given feature set (vector + CV metrics + graphic)."""
     _fit_ridge(site=site, panel=panel, features=str(features),
                alpha=alpha, n_boot=n_boot, seed=seed, iteration=iteration,
-               emit_json=emit_json, trim=_trim(trim_outliers, trim_lower, trim_upper, trim_on),
-               **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile))
+               emit_json=emit_json, init_vector=str(init_vector) if init_vector else None, trim=_trim(trim_outliers, trim_lower, trim_upper, trim_on),
+               **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile, schema))
 
 
 @app.command("fit-lasso")
@@ -203,7 +243,9 @@ def fit_lasso_command(
     cohort_target_sql_file: Optional[Path] = _COHORT_TGT_FILE,
     max_rows: Optional[int] = _MAX_ROWS,
     cb_profile: str = _CB_PROFILE,
+    schema: Optional[str] = _SCHEMA,
     alpha: float = typer.Option(0.008, help="LASSO L1 penalty"),
+    init_vector: Optional[Path] = _INIT_VEC,
     n_boot: int = typer.Option(2000, help="Bootstrap resamples for the 95% CIs"),
     seed: int = typer.Option(42, help="Random seed"),
     iteration: int = _ITER,
@@ -216,8 +258,8 @@ def fit_lasso_command(
     """Phase 2 (site): fit LASSO on a given feature set (vector + CV metrics + graphic)."""
     _fit_lasso(site=site, panel=panel, features=str(features),
                alpha=alpha, n_boot=n_boot, seed=seed, iteration=iteration,
-               emit_json=emit_json, trim=_trim(trim_outliers, trim_lower, trim_upper, trim_on),
-               **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile))
+               emit_json=emit_json, init_vector=str(init_vector) if init_vector else None, trim=_trim(trim_outliers, trim_lower, trim_upper, trim_on),
+               **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile, schema))
 
 
 @app.command("fit-rf")
@@ -238,6 +280,7 @@ def fit_rf_command(
     cohort_target_sql_file: Optional[Path] = _COHORT_TGT_FILE,
     max_rows: Optional[int] = _MAX_ROWS,
     cb_profile: str = _CB_PROFILE,
+    schema: Optional[str] = _SCHEMA,
     n_trees: int = typer.Option(200, help="Random Forest trees"),
     n_boot: int = typer.Option(2000, help="Bootstrap resamples for the 95% CIs"),
     seed: int = typer.Option(42, help="Random seed"),
@@ -252,7 +295,7 @@ def fit_rf_command(
     _fit_rf(site=site, panel=panel, features=str(features),
             n_trees=n_trees, n_boot=n_boot, seed=seed, iteration=iteration,
             emit_json=emit_json, trim=_trim(trim_outliers, trim_lower, trim_upper, trim_on),
-            **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile))
+            **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile, schema))
 
 
 @app.command("fit-logistic")
@@ -273,6 +316,7 @@ def fit_logistic_command(
     cohort_target_sql_file: Optional[Path] = _COHORT_TGT_FILE,
     max_rows: Optional[int] = _MAX_ROWS,
     cb_profile: str = _CB_PROFILE,
+    schema: Optional[str] = _SCHEMA,
     penalty: str = typer.Option("l2", help="l2 (Ridge analogue) or l1 (LASSO analogue)"),
     alpha: float = typer.Option(1.0, help="Penalty strength; the classifier uses C = 1/alpha"),
     responder_threshold: float = typer.Option(
@@ -293,7 +337,7 @@ def fit_logistic_command(
                   penalty=penalty, alpha=alpha, responder_threshold=responder_threshold,
                   n_boot=n_boot, seed=seed, iteration=iteration, emit_json=emit_json,
                   trim=_trim(trim_outliers, trim_lower, trim_upper, trim_on),
-                  **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile))
+                  **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile, schema))
 
 
 @app.command("fit-models")
@@ -314,6 +358,7 @@ def fit_models_command(
     cohort_target_sql_file: Optional[Path] = _COHORT_TGT_FILE,
     max_rows: Optional[int] = _MAX_ROWS,
     cb_profile: str = _CB_PROFILE,
+    schema: Optional[str] = _SCHEMA,
     ridge_alpha: float = typer.Option(1.0, help="Ridge L2 penalty"),
     lasso_alpha: float = typer.Option(0.008, help="LASSO L1 penalty"),
     n_trees: int = typer.Option(200, help="Random Forest trees"),
@@ -336,7 +381,7 @@ def fit_models_command(
                 with_logistic=with_logistic, responder_threshold=responder_threshold,
                 n_boot=n_boot, seed=seed, iteration=iteration, emit_json=emit_json,
                 trim=_trim(trim_outliers, trim_lower, trim_upper, trim_on),
-                **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile))
+                **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile, schema))
 
 
 # ---------------------------------------------------------------- site: Phase 3
@@ -360,6 +405,7 @@ def apply_coefficients_command(
     cohort_target_sql_file: Optional[Path] = _COHORT_TGT_FILE,
     max_rows: Optional[int] = _MAX_ROWS,
     cb_profile: str = _CB_PROFILE,
+    schema: Optional[str] = _SCHEMA,
     ridge_alpha: float = typer.Option(1.0, help="Ridge L2 penalty for the solo model"),
     lasso_alpha: float = typer.Option(0.008, help="LASSO L1 penalty for the solo model"),
     n_boot: int = typer.Option(2000, help="Bootstrap resamples for the 95% CIs"),
@@ -372,7 +418,7 @@ def apply_coefficients_command(
         lasso_vector=str(lasso_vector) if lasso_vector else None,
         rf_union=str(rf_union) if rf_union else None,
         ridge_alpha=ridge_alpha, lasso_alpha=lasso_alpha, n_boot=n_boot, seed=seed,
-        **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile),
+        **_files(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id, cohort_sql, cohort_sql_file, cohort_target_sql, cohort_target_sql_file, max_rows, cb_profile, schema),
     )
 
 
@@ -397,6 +443,29 @@ def aggregate_vectors_command(
 ):
     """Phase 2 (aggregator): combine the site results. JSON in -> one federated JSON per algorithm."""
     _aggregate_vectors(vectors=[str(f) for f in vector], method=method, iteration=iteration)
+
+
+# ---------------------------------------------- site: assessment across the rounds
+@app.command("round-metrics")
+def round_metrics_command(
+    predictions: List[Path] = typer.Option(..., "--predictions", help="A round's *_fit_predictions.csv (repeat --predictions for every round and site)"),
+    n_boot: int = typer.Option(2000, help="Bootstrap resamples for the 95% CIs"),
+    seed: int = typer.Option(42, help="Random seed"),
+):
+    """Did the rounds help? Paired comparison of each round against the one before it.
+
+    Give it every round's prediction file. For each site and model it reports the
+    held-out R-squared with its own interval, the PAIRED change against the previous
+    round with an interval and the fraction of resamples that improved, and the
+    train-versus-held-out gap. Across sites it reports the mean and the spread
+    together, because an aggregate can lift the mean while making a small site worse.
+
+    Comparing two rounds' separate intervals instead gives the wrong answer on these
+    cohorts: each is marginal and wide enough to overlap almost regardless, so a real
+    change reads as no change. The pairing is what makes the question answerable.
+    """
+    from .rounds import round_metrics as _round_metrics
+    _round_metrics(predictions=[str(f) for f in predictions], n_boot=n_boot, seed=seed)
 
 
 # ------------------------------------------------------- site: Phase 0 (discovery)

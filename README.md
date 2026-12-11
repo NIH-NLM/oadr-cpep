@@ -34,6 +34,7 @@ One CLI (`oadr-cpep`) provides both the per-site and coordinator steps:
 | `fit-logistic` | site · Phase 2 | responder classifier → **ROC AUC** (the only model here that has one) |
 | `fit-models` | site · Phase 2 | convenience — runs the three regressors, plus `--with-logistic` |
 | `apply-coefficients` | site · Phase 3 | this site's OWN outcome using the federated results — solo vs federated across Ridge/LASSO/RF (`--ridge-vector` / `--lasso-vector` / `--rf-union`), bootstrap 95% CI, combined graphic |
+| `round-metrics` | site · assessment | did the rounds help? **paired** change in held-out R² per round, the train-vs-held-out gap, and the cross-site mean *with its spread* (`--predictions`, repeat per round and site) |
 | `consensus-features` | aggregator · Phase 1 | tally the given per-site selections (`--features`, repeat per site) into a consensus feature set |
 | `aggregate-vectors` | aggregator · Phase 2 | combine the given per-site vectors/forests (`--vector`, repeat per file) — FedAvg / median / mean + union of forests |
 
@@ -290,6 +291,76 @@ different cutoffs. **Confirm the cutoff before publishing from it.** Where a sit
 falls entirely on one side of it, `roc_auc` is `null` with a stated reason rather
 than a fabricated number.
 
+## Did the rounds help?
+
+From round 2 on, each site can start from the previous round's aggregate
+(`--init-vector`), so there is a claim to test: *this round is better than the last
+one.* Testing it by putting the two rounds' confidence intervals side by side gives
+the wrong answer on these cohorts. Each interval is **marginal** — it carries the
+whole variance of a small sample — so at SDY569's ten subjects it spans more than a
+unit of R². Two rounds can differ by a quarter of a unit and still produce intervals
+that sit almost on top of each other. Read as "no change", that is simply wrong.
+
+Successive rounds score the same subjects with the same folds, so the comparison is
+**paired**. Resampling the subjects once and scoring both rounds on that same
+resample removes the shared variance and leaves the variance of the difference,
+which is the quantity the question is about. Every fit therefore now writes its
+per-subject predictions, and `round-metrics` does the comparison:
+
+```bash
+# every round of every site, each file named once
+oadr-cpep round-metrics \
+  --predictions round1/SDY524_from-consensus_panelB_ridge_fit_predictions.csv \
+  --predictions round2/SDY524_from-consensus_panelB_ridge_fit_predictions.csv \
+  --predictions round1/SDY569_from-consensus_panelB_ridge_fit_predictions.csv \
+  --predictions round2/SDY569_from-consensus_panelB_ridge_fit_predictions.csv
+```
+
+`round_metrics.csv` — one row per site, panel, method and round:
+
+| Column | Reading |
+|---|---|
+| `r2_oof`, `r2_oof_lo/hi` | this round's held-out R² and its own (marginal) interval |
+| `delta_r2`, `delta_r2_lo/hi` | the **paired** change against the previous round at the same site |
+| `fraction_resamples_improved` | how the interval leans — a CI that just includes zero is a different message from one centred on it |
+| `verdict` | `improved` (interval excludes zero), `degraded`, or `inconclusive`. Three outcomes, not four: grading the lean would dress a judgement up as a test |
+| `train_oof_gap` | in-sample minus held-out R². A gap that widens round on round is the local overfitting signal |
+| `init_vector` | which aggregate this round started from. Blank is a cold start |
+| `compared_with`, `paired_note` | which round it was paired with, or why it could not be |
+
+`round_metrics_summary.csv` collapses the sites per round and reports the mean
+**with** `r2_oof_sd`, `delta_r2_min/max`, `n_sites_improved` and `n_sites_degraded`.
+Federated overfitting here does not look like the single-site kind: the signature is
+an aggregate that lifts the largest site while hurting the small ones, which raises
+the mean and widens the spread. A table of means alone reports that as a success, so
+the spread is reported beside it and a mean that rises while a site degrades is
+logged as a warning.
+
+Three things the command refuses to do, each because the quiet version flatters the
+run:
+
+* **pair two different populations.** If a trim threshold or feature list moved
+  between rounds, the subject count or the outcome values change; the delta is left
+  blank with the reason rather than computed across two cohorts.
+* **count a round twice.** The same site, method and round in two files would double
+  the subjects and halve every interval.
+* **accept a metrics CSV.** The per-subject predictions are what a paired comparison
+  needs; a scalar table cannot stand in for them.
+
+**One leak it can only report.** If the aggregate a round starts from was built
+partly from this site's own previous round, the prior has already seen the subjects
+the cross-validation is about to hold out, and the held-out score is optimistic.
+`fit-ridge` / `fit-lasso` log a warning naming the site when `input_models` says so.
+A mean of coefficient vectors cannot be un-mixed after the fact — `apply-coefficients`
+drops this site's own forests before scoring, but there is no equivalent for an
+averaged vector. The clean fix is an aggregate emitted *without* this site; until
+then, report the number as not leave-self-out.
+
+**The prediction files stay at the site.** They are per-subject, so they are not a
+payload and must never be mapped as a Federated Data Output. They carry no subject
+id and no counts, so a careless glob leaks predictions rather than people. The
+exchange format remains the `*_iter<n>.json`.
+
 ## Outlier trimming
 
 Off by default. `--trim-outliers` keeps rows between `--trim-lower` (5) and
@@ -395,6 +466,7 @@ src/oadr_cpep/        one function per process, grouped into logical modules
   fit.py            fit_ridge, fit_lasso, fit_rf, fit_models   (Phase 2)
   apply.py          apply_coefficients                        (Phase 3, site outcome)
   aggregate.py      consensus_features, aggregate_vectors     (aggregator)
+  rounds.py         round_metrics                             (assessment across rounds)
   plot.py           all graphics (matplotlib PNG/SVG, plotly HTML)
   common_utils.py   load / within-site scale / CV / R² / bootstrap
   oadr_data.py      Panel A / Panel B loader (ported from oadr-autoantibody)
