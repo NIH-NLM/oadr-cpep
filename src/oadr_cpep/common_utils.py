@@ -135,6 +135,46 @@ def bootstrap_r2_ci(y, p, n_boot, seed):
     return float(np.nanpercentile(out, 2.5)), float(np.nanpercentile(out, 97.5))
 
 
+
+def paired_r2_delta_ci(y, before, after, n_boot, seed):
+    """CI for the change in R2 between two models scored on the same subjects.
+
+    Two separate ``bootstrap_r2_ci`` intervals cannot answer "did this round help?".
+    They are marginal: each carries the full variance of a small cohort, so at n=10
+    they are wide enough to overlap almost completely even when every subject
+    improved. Reading that overlap as "no change" is wrong, and reading the two point
+    estimates as a change is equally wrong.
+
+    Resampling the subjects ONCE and scoring both models on that same resample removes
+    the shared variance and leaves the variance of the difference, which is the
+    quantity the question is actually about. Successive rounds are run on the same
+    cohort with the same folds, so the comparison is paired by construction; this just
+    stops throwing that away.
+
+    Returns ``(delta, lo, hi, fraction_improved)``. The fraction is reported because a
+    CI that only just includes zero is a different message from one centred on it, and
+    rounding either to "not significant" loses what the run actually showed.
+    """
+    y = np.asarray(y, dtype=float)
+    before, after = np.asarray(before, dtype=float), np.asarray(after, dtype=float)
+    m = ~(np.isnan(before) | np.isnan(after))
+    yy, b, a = y[m], before[m], after[m]
+
+    def _r2(idx):
+        ys = yy[idx]
+        tss = float(np.sum((ys - ys.mean()) ** 2))
+        if tss <= 0:
+            return np.nan
+        return (float(np.sum((ys - b[idx]) ** 2)) - float(np.sum((ys - a[idx]) ** 2))) / tss
+
+    full = np.arange(len(yy))
+    delta = _r2(full)
+    rng = np.random.default_rng(seed)
+    draws = np.array([_r2(rng.integers(0, len(yy), len(yy))) for _ in range(n_boot)])
+    lo, hi = np.nanpercentile(draws, 2.5), np.nanpercentile(draws, 97.5)
+    return float(delta), float(lo), float(hi), float(np.nanmean(draws > 0))
+
+
 # ------------------------------------------------------------------ discrimination
 def c_index(y, p):
     """Harrell's C-index on a continuous outcome — the regression analogue of ROC AUC.

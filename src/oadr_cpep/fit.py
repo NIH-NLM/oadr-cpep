@@ -60,6 +60,38 @@ def _write_linear_vector(path, feats, model, site, panel, n, method, alpha, sour
     vec.to_csv(path, index=False)
 
 
+def _write_oof_predictions(path, y, oof, train, site, panel, method, iteration, init_vector):
+    """The per-subject predictions, kept so later rounds can be compared honestly.
+
+    Two rounds' marginal confidence intervals cannot say whether a round helped: on a
+    small cohort each carries the full variance of that cohort, so they overlap almost
+    regardless. The paired difference can, but only if the per-subject predictions
+    survive the run — until now they were computed and discarded, leaving nothing to
+    pair, and the round table could report a change without a test of it.
+
+    Both predictions are written for the same rows. ``oof_pred`` is held-out, the
+    number worth reporting; ``train_pred`` is in-sample from the full-data fit, which
+    on its own flatters the model but as a *gap* against ``oof_pred`` is the local
+    overfitting signal — a gap that widens round on round is the warning the diagram's
+    feedback arrow would otherwise hide. ``init_vector`` names the aggregate the round
+    started from, because "did round 2 beat round 1" has no answer until you know what
+    round 2 was handed.
+
+    Subject-level, so this file stays at the site. It is not a payload and must never
+    be mapped into a federated output; the exchange format is the ``*_iter<n>.json``.
+    Row order follows the design matrix, which is what lets two rounds line up — and
+    ``y_true`` travels alongside so a mismatch is detectable rather than assumed.
+
+    ``site`` and ``panel`` are carried in the file rather than left to be parsed back
+    out of its name: the stem already varies with the feature-list tag, and a round
+    table that silently mis-attributes a site is worse than one that will not build.
+    """
+    pd.DataFrame({"y_true": y, "oof_pred": oof, "train_pred": train,
+                  "site": site, "panel": panel, "method": method, "iteration": iteration,
+                  "init_vector": os.path.basename(str(init_vector)) if init_vector else ""
+                  }).to_csv(path, index=False)
+
+
 def _write_metrics(path, site, panel, method, feats, n, metrics, source, iteration, extra=None):
     row = {"site": site, "panel": panel, "method": method, "n_subjects": n,
            "n_features": len(feats), "iteration": iteration,
@@ -140,18 +172,127 @@ def _files_kwargs(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id,
                                profilename=cb_profile, max_rows=max_rows)}
 
 
+# ------------------------------------------------------------------ federated rounds
+class _ProximalLinear:
+    """A linear model fitted as an *update* to an incoming federated vector.
+
+    Federation only learns if each round starts where the last one finished, and no
+    scikit-learn regressor offers that. ``Ridge`` has no ``warm_start`` at all, and the
+    one on ``Lasso`` merely shortens the path to the same convex optimum, so it carries
+    no information between rounds.
+
+    Fitting the update does work. For a prior ``w_in``,
+
+        argmin ||y - Xw||^2 + a||w - w_in||^2
+            ==  w_in + Ridge(a, fit_intercept=False).fit(X, y - X w_in).coef_
+
+    exactly — an equality, not an approximation. So a site solves its usual problem on
+    the residual the incoming model leaves behind, and reports the sum. The penalty then
+    falls on the step away from the aggregate instead of on the coefficients themselves,
+    which is what stops a ten-subject site from walking away from everything the
+    federation has learned. ``alpha`` therefore means something different from round two
+    on: the cost of disagreeing with the other sites, not the cost of a large coefficient.
+
+    Round one has no prior: ``w_in`` is zero, the residual is ``y``, and this reduces to
+    the plain estimator, so a first round is unchanged by any of it.
+
+    Composing inside the estimator, rather than adding the offset back at each call site,
+    is what keeps cross-validation honest. ``predict`` returns the combined model, so
+    every fold scores what the site would actually ship. Scoring the residual fit instead
+    gives a magnificent R-squared that means nothing.
+    """
+
+    def __init__(self, build, w_in, b_in):
+        self._build = build
+        self.w_in = np.asarray(w_in, dtype=float)
+        self.b_in = float(b_in)
+
+    def fit(self, X, y):
+        self._m = self._build().fit(X, y - (X @ self.w_in + self.b_in))
+        self.coef_ = self.w_in + np.ravel(self._m.coef_)
+        self.intercept_ = self.b_in + float(np.ravel(self._m.intercept_)[0])
+        return self
+
+    def predict(self, X):
+        return X @ self.coef_ + self.intercept_
+
+
+def _incoming_vector(init_vector, feats, concepts, site=None):
+    """An aggregate payload -> this site's ``(w_in, b_in)``, aligned to ``feats``.
+
+    Matching is by OMOP concept id, never by column name: two sites agree on the clinical
+    entity, not on what they call it, which is the whole reason concept ids travel in the
+    payload. A local feature the aggregate does not mention starts at zero; an incoming
+    coefficient for a feature this site does not hold is dropped. Both are ordinary in a
+    federation and both are counted in the log, because from the outside a silent
+    mismatch and a model that learned nothing look exactly alike.
+
+    One honesty check rides along. If the aggregate was built partly from this site's
+    own previous round, then this round starts from a prior that has already seen the
+    subjects the cross-validation is about to hold out — so the held-out score is
+    optimistic, by an amount nothing here can measure. ``apply.py`` solves the same
+    problem for the forests by dropping this site's own contribution before scoring,
+    but a mean of coefficient vectors cannot be un-mixed after the fact: the only
+    clean fix is an aggregate emitted without this site, and until the aggregator
+    emits one, the warning is the honest output.
+    """
+    doc = pl.read(init_vector)
+    cmap = concepts or {}
+    incoming = {pl.entry_key(e): float(e.get("coefficient", 0.0))
+                for e in doc.get("coefficients", [])
+                if e.get("value_type") != "intercept"}
+    w = np.zeros(len(feats), dtype=float)
+    matched = set()
+    for i, f in enumerate(feats):
+        k = pl.entry_key({"feature": f, **cmap.get(f, {})})
+        if k in incoming:
+            w[i] = incoming[k]
+            matched.add(k)
+    own = [m for m in doc.get("input_models", [])
+           if site is not None and str(m.get("site", "")) == str(site)]
+    if own:
+        logger.warning(
+            f"{site}: {os.path.basename(str(init_vector))} was built from "
+            f"{len(doc.get('input_models', []))} site(s) INCLUDING {site} itself "
+            f"(iteration {own[0].get('iteration')}). This round therefore starts from a "
+            f"prior that has already seen every subject, so its cross-validated score "
+            f"is optimistic and is not a leave-self-out result. Report it as such, or "
+            f"aggregate without this site and start from that instead.")
+
+    unused = sorted(set(incoming) - matched)
+    logger.info(
+        f"init-vector {os.path.basename(str(init_vector))} "
+        f"(iteration {doc.get('iteration')}): matched {len(matched)}/{len(feats)} local "
+        f"feature(s); {len(unused)} incoming coefficient(s) not held here"
+        + (f": {unused}" if unused else ""))
+    if not matched:
+        raise SystemExit(
+            f"{init_vector} shares no feature with this site (matched 0 of {len(feats)}): "
+            f"the aggregate and the local features disagree on concept ids. Starting from "
+            f"it would silently be a cold start, which reads as 'federation did not help'.")
+    return w, float(doc.get("intercept", 0.0))
+
+
 # ------------------------------------------------------------------ linear regressors
 def _fit_linear(kind, site, panel, features, files, outdir, alpha, n_boot, seed,
-                iteration, emit_json, trim, concepts):
+                iteration, emit_json, trim, concepts, init_vector=None):
     """Shared body for Ridge and LASSO — identical but for the estimator and label."""
-    build = ((lambda: Lasso(alpha=alpha, max_iter=50000)) if kind == "lasso"
-             else (lambda: Ridge(alpha=alpha)))
     frame, feats, X, y, src, tag, trim_info, _t = _prepare(site, panel, features, files, trim)
     concepts = concepts or frame.attrs.get("concepts", {})
+    base = ((lambda: Lasso(alpha=alpha, max_iter=50000)) if kind == "lasso"
+            else (lambda: Ridge(alpha=alpha)))
+    # With an incoming aggregate this site fits the update to it, not a fresh model;
+    # without one, `base` is used untouched and the round is exactly what it always was.
+    if init_vector:
+        w_in, b_in = _incoming_vector(init_vector, feats, concepts, site)
+        build = lambda: _ProximalLinear(base, w_in, b_in)
+    else:
+        build = base
     p = panel.upper(); stem = cu.stem(site, panel, tag)
     os.makedirs(outdir, exist_ok=True)
     logger.info(f"{site} panel {p}: {kind.upper()}(alpha={alpha}) on {len(feats)} "
-                f"features from {src} [iteration {iteration}]: {feats}")
+                f"features from {src} [iteration {iteration}"
+                f"{', continuing from ' + os.path.basename(str(init_vector)) if init_vector else ''}]: {feats}")
 
     sc = MinMaxScaler().fit(X)
     m = build().fit(sc.transform(X), y)
@@ -163,6 +304,9 @@ def _fit_linear(kind, site, panel, features, files, outdir, alpha, n_boot, seed,
     metrics = _regression_metrics(y, pred, n_boot, seed)
     _write_metrics(os.path.join(outdir, f"{stem}_{kind}_fit_metrics.csv"),
                    site, p, kind, feats, len(y), metrics, src, iteration, {"alpha": alpha})
+    _write_oof_predictions(os.path.join(outdir, f"{stem}_{kind}_fit_predictions.csv"),
+                           y, pred, m.predict(sc.transform(X)), site, p, kind,
+                           iteration, init_vector)
     plot.scatter(y, pred,
                  f"{kind.upper()} — {site} panel {p} (5-fold CV)\n"
                  f"R²={metrics['r2']:+.2f}  MSE={metrics['mse']:.3f}  "
@@ -176,7 +320,11 @@ def _fit_linear(kind, site, panel, features, files, outdir, alpha, n_boot, seed,
                    iteration=iteration, site=site, panel=p, algorithm=kind,
                    feats=feats, coefs=np.ravel(m.coef_), intercept=float(m.intercept_),
                    hyperparameters={"alpha": alpha, "penalty": "L1" if kind == "lasso" else "L2",
-                                    "seed": seed},
+                                    "seed": seed,
+                                    # from round 2 on, alpha penalises the step away from
+                                    # the aggregate rather than the coefficients themselves
+                                    "init_vector": os.path.basename(str(init_vector)) if init_vector else None,
+                                    "alpha_applies_to": "update" if init_vector else "coefficients"},
                    trim_info=trim_info, metrics=metrics, src=src,
                    cohort_id=files.get("cohort_id"), concepts=concepts)
 
@@ -186,12 +334,12 @@ def fit_ridge(site, panel="B", features=None, *, tidy=None, aa=None, demo=None,
            cohort_sql=None, cohort_target_sql=None, max_rows=None,
            cb_profile="", outdir=".",
               alpha=1.0, n_boot=2000, seed=42, iteration=1, emit_json=False,
-              trim=None, concepts=None):
+              trim=None, concepts=None, init_vector=None):
     """Fit Ridge(alpha) on the feature set -> coefficient vector, CV metrics, graphic."""
     _fit_linear("ridge", site, panel, features,
                 _files_kwargs(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id,
                               cohort_sql, cohort_target_sql, max_rows, cb_profile),
-                outdir, alpha, n_boot, seed, iteration, emit_json, trim, concepts)
+                outdir, alpha, n_boot, seed, iteration, emit_json, trim, concepts, init_vector)
 
 
 def fit_lasso(site, panel="B", features=None, *, tidy=None, aa=None, demo=None,
@@ -199,12 +347,12 @@ def fit_lasso(site, panel="B", features=None, *, tidy=None, aa=None, demo=None,
            cohort_sql=None, cohort_target_sql=None, max_rows=None,
            cb_profile="", outdir=".",
               alpha=0.008, n_boot=2000, seed=42, iteration=1, emit_json=False,
-              trim=None, concepts=None):
+              trim=None, concepts=None, init_vector=None):
     """Fit Lasso(alpha) on the feature set -> coefficient vector, CV metrics, graphic."""
     _fit_linear("lasso", site, panel, features,
                 _files_kwargs(tidy, aa, demo, cpeptide, arms, arm_subjects, cohort_id,
                               cohort_sql, cohort_target_sql, max_rows, cb_profile),
-                outdir, alpha, n_boot, seed, iteration, emit_json, trim, concepts)
+                outdir, alpha, n_boot, seed, iteration, emit_json, trim, concepts, init_vector)
 
 
 # ------------------------------------------------------------------ random forest
@@ -244,6 +392,9 @@ def fit_rf(site, panel="B", features=None, *, tidy=None, aa=None, demo=None,
     metrics = _regression_metrics(y, pred, n_boot, seed)
     _write_metrics(os.path.join(outdir, f"{stem}_rf_fit_metrics.csv"),
                    site, p, "rf", feats, len(y), metrics, src, iteration, {"n_trees": n_trees})
+    _write_oof_predictions(os.path.join(outdir, f"{stem}_rf_fit_predictions.csv"),
+                           y, pred, rf.predict(sc.transform(X)), site, p, "rf",
+                           iteration, None)
     plot.scatter(y, pred,
                  f"RF — {site} panel {p} (5-fold CV)\n"
                  f"R²={metrics['r2']:+.2f}  MSE={metrics['mse']:.3f}  "
